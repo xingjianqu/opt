@@ -389,8 +389,43 @@ function fmtNum(v: number | null | undefined, digits=3) {
 /* 联动：物料/时间变化 → 刷新 工单/机台/工站 */
 watch([() => q.value.part_no, () => q.value.start_date, () => q.value.end_date, () => q.value.sites], async () => {
   if (!validPartNo(q.value.part_no) || !q.value.start_date || !q.value.end_date) return
-  await Promise.all([fetchWorkorders(), fetchMachines(), fetchStations()])
+  await Promise.all([fetchWorkorders(), fetchStations()])
 })
+
+// 是否满足“可以加载/选择机台”的条件：只看 物料号 + 时间 + 工单
+const readyForMachines = computed(() => {
+  const hasPart = validPartNo(q.value.part_no)
+  const hasTime = !!q.value.start_date && !!q.value.end_date
+  const hasWO   = Array.isArray(q.value.workorders)
+    ? q.value.workorders.length > 0   // 空数组不算
+    : !!q.value.workorders            // 字符串/单值
+  return hasPart && hasTime && hasWO
+})
+
+// 依赖里保留 sites：站点变更也会刷新机台；但 gating 仍只看三项
+watch(
+  [
+    () => q.value.part_no,
+    () => q.value.start_date,
+    () => q.value.end_date,
+    () => q.value.workorders,
+    () => q.value.sites,             // 仅用于触发刷新，不参与 gating
+  ],
+  async () => {
+    if (!readyForMachines.value) {
+      // 不满足条件：清空机台候选与已选
+      machineOpts.value = []            // 你的机台选项列表变量
+      q.value.machines = undefined    // 你的机台选中值字段
+      return
+    }
+    await fetchMachines()
+  },
+  { immediate: true }
+)
+
+// （可选）下拉禁用，避免误选
+// <el-select v-model="q.machine" :options="machines" :disabled="!readyForMachines" />
+
 
 async function fetchStations() {
   const { data } = await axios.post('/analysis/type1/meta/stations', {
@@ -611,7 +646,12 @@ function exportExcel() {
   grid-template-columns: 1fr 300px;  /* 左边图表自适应，右边参数卡固定宽度 */
   gap: 12px;
 }
-
+.query-actions{
+  /* 让这一行占满，并把内容靠右 */
+  width: 100%;
+  text-align: right;          /* 通用、兼容性最好 */
+  margin-top: 8px;            /* 和上面表单留点间距 */
+}
 /* 右侧管控参数：灰色斑马纹 + 数值右对齐 */
 .right-stats .rs-body > .rs-row {
   display: grid;

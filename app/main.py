@@ -21,5 +21,6 @@ def ping():
     return {"status": "ok"}
 
 from app.router.analysis_type2 import router as type2_router
-
+from app.router.analysis_type3 import router as type3_router
 app.include_router(type2_router)
+app.include_router(type3_router)

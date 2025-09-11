@@ -195,7 +195,6 @@ def meta_workorders(p: MetaQuery, db=Depends(get_db)):
           AND ( :part_no IS NULL OR "PART_NO" ILIKE :part_no )
           AND ( "PART_NO" LIKE '260%%' OR "PART_NO" LIKE '262%%' OR "PART_NO" LIKE '280%%' )
         ORDER BY "WorkOrder" DESC
-        LIMIT 10
     """
     params = {
         "start": p.start_date, "end": p.end_date,
@@ -214,7 +213,6 @@ def meta_machines(p: MetaQuery, db=Depends(get_db)):
           AND ( :wos_is_null OR "WorkOrder" = ANY(:workorders) )
           AND ( "PART_NO" LIKE '260%%' OR "PART_NO" LIKE '262%%' OR "PART_NO" LIKE '280%%' )
         ORDER BY "Host_Name"
-        LIMIT 10
     """
     params = {
         "start": p.start_date, "end": p.end_date,
