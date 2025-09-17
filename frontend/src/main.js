@@ -7,7 +7,7 @@ import 'element-plus/dist/index.css'
 
 import VueECharts from 'vue-echarts'
 import axios from 'axios'
-axios.defaults.baseURL = 'http://localhost:8000'
+axios.defaults.baseURL = import.meta.env.VITE_API_BASE || '/analysis'
 const app = createApp(App)
 app.use(ElementPlus)
 

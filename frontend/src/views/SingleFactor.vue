@@ -32,7 +32,19 @@
 
           <el-col :span="6">
             <el-form-item label="物料号" :error="materialError" required>
-              <el-input v-model.trim="q.part_no" placeholder="选择物料号（260/262/280开头）" />
+              <el-select
+                v-model="q.part_no"
+                filterable
+                remote
+                clearable
+                reserve-keyword
+                placeholder="输入关键词搜索（260/262/280开头）"
+                :remote-method="remoteSearchPartNo"
+                :loading="partNoLoading"
+                style="width:100%"
+              >
+                <el-option v-for="p in partNoOpts" :key="p" :label="p" :value="p" />
+              </el-select>
             </el-form-item>
           </el-col>
 
@@ -60,26 +72,23 @@
             </el-form-item>
           </el-col>
 
-          <el-col :span="6">
-            <el-form-item label="通道" :required="q.type_choice==='通道'">
-              <el-select v-model="q.channels" multiple placeholder="请选择" style="width:100%">
-                <el-option v-for="c in CH_OPTIONS" :key="c" :label="String(c)" :value="c"/>
-              </el-select>
-            </el-form-item>
-          </el-col>
 
-          <el-col :span="6">
-            <el-form-item label="参数类型" required>
-              <el-select v-model="q.parameter_type" placeholder="选择参数类型" style="width:100%">
-                <el-option v-for="p in paramOpts" :key="p" :label="p" :value="p" />
-              </el-select>
-            </el-form-item>
-          </el-col>
+
+
 
           <el-col :span="4">
             <el-form-item label="工站"required>
               <el-select v-model="q.station" placeholder="选择工站" @change="fetchParams" style="width:100%">
                 <el-option v-for="s in stationOpts" :key="s" :label="s" :value="s"/>
+              </el-select>
+            </el-form-item>
+          </el-col>
+
+          <!-- ★ 参数类型：只有选完工站后才显示 -->
+          <el-col :span="6" v-if="q.station">
+            <el-form-item label="参数类型" required>
+              <el-select v-model="q.parameter_type" placeholder="选择参数类型" style="width:100%">
+                <el-option v-for="p in paramOpts" :key="p" :label="p" :value="p" />
               </el-select>
             </el-form-item>
           </el-col>
@@ -93,7 +102,7 @@
           </el-col>
 
           <el-col :span="4" >
-            <el-form-item label="Wafer类型">
+            <el-form-item label="Wafer类型":required="q.type_choice==='wafer'">
               <el-select v-model="q.wafer_types" multiple collapse-tags collapse-tags-tooltip
                          placeholder="选择Wafer类型" style="width:100%">
                 <el-option v-for="w in WAFER_TYPE_OPTIONS" :key="w.value" :label="w.label" :value="w.value"/>
@@ -101,13 +110,7 @@
             </el-form-item>
           </el-col>
 
-          <el-col :span="5">
-            <el-form-item label="温度">
-              <el-select v-model="q.temps" multiple collapse-tags collapse-tags-tooltip placeholder="多选温度" style="width:100%">
-                <el-option v-for="t in TEMP_OPTIONS" :key="t.value" :label="t.label" :value="t.value"/>
-              </el-select>
-            </el-form-item>
-          </el-col>
+
 
           <el-col :span="5">
             <el-form-item label="测试机台" :required="q.type_choice==='机台'">
@@ -118,6 +121,37 @@
           </el-col>
         </el-row>
 
+        <el-col :span="5" v-if="q.type_choice==='人员'">
+          <el-form-item label="人员">
+            <el-select
+              v-model="q.operators"
+              multiple
+              :multiple-limit="10"
+              collapse-tags
+              collapse-tags-tooltip
+              placeholder="选择人员（最多 10 个）"
+              style="width:100%"
+            >
+              <el-option v-for="op in operatorOpts" :key="op" :label="op" :value="op"/>
+            </el-select>
+          </el-form-item>
+        </el-col>
+
+        <el-col :span="4">
+          <el-form-item label="温度">
+            <el-select v-model="q.temps" multiple collapse-tags collapse-tags-tooltip placeholder="多选温度" style="width:100%">
+              <el-option v-for="t in TEMP_OPTIONS" :key="t.value" :label="t.label" :value="t.value"/>
+            </el-select>
+          </el-form-item>
+        </el-col>
+
+        <el-col :span="4">
+          <el-form-item label="通道" :required="q.type_choice==='通道'">
+            <el-select v-model="q.channels" multiple placeholder="请选择" style="width:100%">
+              <el-option v-for="c in CH_OPTIONS" :key="c" :label="String(c)" :value="c"/>
+            </el-select>
+          </el-form-item>
+        </el-col>
         <!-- 右下角操作按钮 -->
         <div class="query-actions">
           <el-button @click="onReset">重置</el-button>
@@ -263,8 +297,9 @@ import { ElMessage } from 'element-plus'
 
 import VChart from 'vue-echarts'
 import { use } from 'echarts/core'
-import { BoxplotChart, ScatterChart } from 'echarts/charts'
+import { BoxplotChart, ScatterChart,LineChart } from 'echarts/charts'
 import {
+
   GridComponent,
   TooltipComponent,
   LegendComponent,
@@ -277,6 +312,7 @@ import { CanvasRenderer } from 'echarts/renderers'
 // 注册到 ECharts
 use([
   BoxplotChart,
+  LineChart,
   ScatterChart,
   GridComponent,
   TooltipComponent,
@@ -319,9 +355,14 @@ const q = ref({
   machines: [] as string[],
   channels: [] as number[],
   wafer_types: [] as string[],
+  operators: [] as string[],
   temps: TEMP_OPTIONS.map(t => t.value),
 })
 
+const partNoOpts = ref<string[]>([])
+const partNoLoading = ref(false)
+let partNoTimer: number | null = null
+const operatorOpts = ref<string[]>([])        // 人员候选
 const stationOpts   = ref<string[]>([])
 const paramOpts     = ref<string[]>([])
 const workorderOpts = ref<string[]>([])
@@ -381,20 +422,60 @@ function validPartNo(v: string) {
   materialError.value = ok ? '' : '只能以 260/262/280 开头'
   return ok
 }
+function hasValidPartNoStrict(v: string) {
+  return !!v && /^(260|262|280)/.test(v)
+}
+
 function fmtNum(v: number | null | undefined, digits=3) {
   if (v == null || Number.isNaN(v)) return '-'
   return Number(v).toFixed(digits)
 }
 
-/* 联动：物料/时间变化 → 刷新 工单/机台/工站 */
+// 2) 监听：当物料号失效时，清空工站/参数/人员，防止残留
+watch(() => q.value.part_no, (v) => {
+  if (!hasValidPartNoStrict(v)) {
+    // 清空与物料绑定的选择
+    q.value.station = ''
+    stationOpts.value = []
+    q.value.parameter_type = ''
+    paramOpts.value = []
+
+    // 清空人员（关键）
+    q.value.operators = []
+    operatorOpts.value = []
+  }
+})
+
+// 3) 获取人员的监听：用严格校验 + 先清空再决定是否取数
+watch(
+  [
+    () => q.value.type_choice,
+    () => q.value.part_no,
+    () => q.value.start_date,
+    () => q.value.end_date,
+    () => q.value.station,
+    () => q.value.sites,
+  ],
+  async () => {
+    // 任何条件变化：先清空人员（防止旧值造成“看起来已选择”的错觉）
+    q.value.operators = []
+    operatorOpts.value = []
+
+  if (!hasValidPartNoStrict(q.value.part_no) || !q.value.start_date || !q.value.end_date || !q.value.station || !q.value.type_choice) return
+  await Promise.all([fetchOperators()])
+  }
+)
+
+
+/* 联动：物料/时间变化 → 刷新 工单/工站 */
 watch([() => q.value.part_no, () => q.value.start_date, () => q.value.end_date, () => q.value.sites], async () => {
-  if (!validPartNo(q.value.part_no) || !q.value.start_date || !q.value.end_date) return
+  if (!hasValidPartNoStrict(q.value.part_no) || !q.value.start_date || !q.value.end_date) return
   await Promise.all([fetchWorkorders(), fetchStations()])
 })
 
 // 是否满足“可以加载/选择机台”的条件：只看 物料号 + 时间 + 工单
 const readyForMachines = computed(() => {
-  const hasPart = validPartNo(q.value.part_no)
+  const hasPart = hasValidPartNoStrict(q.value.part_no)
   const hasTime = !!q.value.start_date && !!q.value.end_date
   const hasWO   = Array.isArray(q.value.workorders)
     ? q.value.workorders.length > 0   // 空数组不算
@@ -426,8 +507,33 @@ watch(
 // （可选）下拉禁用，避免误选
 // <el-select v-model="q.machine" :options="machines" :disabled="!readyForMachines" />
 
+async function remoteSearchPartNo(query: string) {
+  if (partNoTimer) window.clearTimeout(partNoTimer)
+  // 轻微防抖，避免每击键都打一次
+  partNoTimer = window.setTimeout(async () => {
+    if (!query) { partNoOpts.value = []; return }
+    partNoLoading.value = true
+    try {
+      const { data } = await axios.post('/analysis/type1/meta/partnos', {
+        // 作为关键字传给后端
+        part_no: query,
+        // 也把时间和站点传过去，减少数据量（可选）
+
+        sites: q.value.sites
+      })
+      partNoOpts.value = Array.isArray(data) ? data : []
+    } finally {
+      partNoLoading.value = false
+    }
+  }, 300) as unknown as number
+}
 
 async function fetchStations() {
+  q.value.station = ''
+  q.value.parameter_type = ''
+  paramOpts.value = []
+  q.value.operators = []
+  operatorOpts.value = []
   const { data } = await axios.post('/analysis/type1/meta/stations', {
     part_no: q.value.part_no, start_date: fmt(q.value.start_date), end_date: fmt(q.value.end_date), sites: q.value.sites
   })
@@ -455,10 +561,32 @@ async function fetchMachines() {
   })
   machineOpts.value = data || []
 }
+async function fetchOperators() {
+  // 可按需要把 station 一并传给后端用于筛选
+  const { data } = await axios.post('/analysis/type1/meta/operators', {
+    part_no: q.value.part_no,
+    start_date: fmt(q.value.start_date),
+    end_date: fmt(q.value.end_date),
+    sites: q.value.sites,
+    station: q.value.station,   // 可选
+  })
+  operatorOpts.value = Array.isArray(data) ? data : []
+  // 若之前已选择的人员不在候选里，自动清理
+  q.value.operators = (q.value.operators || []).filter(op => operatorOpts.value.includes(op))
+}
 
+function jitterDx(seriesIdx: number, xIndex: number, ptIdx: number, maxPx = 12): number {
+  // 伪随机：基于三元索引做一个确定性 hash，再映射到 [-maxPx, maxPx]
+  // 这样同样的数据每次渲染抖动都一致，不会“闪”
+  const seed =
+    Math.sin((xIndex + 1) * 12.9898 + (ptIdx + 1) * 78.233 + (seriesIdx + 1) * 37.719) *
+    43758.5453;
+  const frac = seed - Math.floor(seed); // [0,1)
+  return (frac * 2 - 1) * maxPx;        // [-maxPx, +maxPx]
+}
 /* 查询 */
 async function onSearch() {
-  if (!q.value.parameter_type || !q.value.start_date || !q.value.end_date || !validPartNo(q.value.part_no)) {
+  if (!q.value.parameter_type || !q.value.start_date || !q.value.end_date || !hasValidPartNoStrict(q.value.part_no)) {
     ElMessage.warning('请完整填写参数类型/时间，物料号需以 260/262/280 开头'); return
   }
   if (!q.value.station) { ElMessage.warning('工站必选'); return }
@@ -477,6 +605,9 @@ async function onSearch() {
   if (q.value.type_choice === 'wafer' && (!q.value.wafer_types?.length)) {
     ElMessage.warning('BY wafer 时请至少选择 1 个 Wafer 类型'); return
   }
+  if (q.value.type_choice === '人员' && (!q.value.operators?.length)) {
+  ElMessage.warning('类型为 BY 人员 时必须选择人员'); return
+}
   const payload = {
     type_choice: q.value.type_choice,
     parameter_type: q.value.parameter_type,
@@ -490,6 +621,7 @@ async function onSearch() {
     machines: q.value.machines,
     channels: q.value.channels,
     wafer_types: q.value.wafer_types,
+    operators: q.value.operators,
     temps: q.value.temps,               // ← 新增
   }
   const payloadLog = JSON.parse(JSON.stringify(payload))
@@ -536,13 +668,60 @@ async function onSearch() {
     ])
 
     // —— 温度散点 series：每个温度一条 ——
-    const scatterSeries = Object.entries(bp.points_by_temp).map(([t, pts]) => ({
-      name: `T=${t}`,
-      type: 'scatter',
-      data: pts,
-      symbolSize: 4,
-      itemStyle: { opacity: 0.55 }
-    }))
+    const tempEntries = Object.entries(bp.points_by_temp || {})
+    const scatterSeries = tempEntries.map(([t, pts], seriesIdx) => {
+      // 将 [[xIndex, y], ...] 转为 [{ value:[xIndex,y], symbolOffset:[dx,0] }, ...]
+      const jittered = (pts || []).map((p, ptIdx) => {
+        const xIndex = Array.isArray(p) ? Number(p[0]) : Number((p as any)?.[0])
+        const yVal   = Array.isArray(p) ? Number(p[1]) : Number((p as any)?.[1])
+        const dx     = jitterDx(seriesIdx, xIndex, ptIdx, 25) // 12px 抖动宽度，可按需调整
+        return { value: [xIndex, yVal], symbolOffset: [dx, 0] }
+      })
+      return {
+        name: `T=${t}`,
+        type: 'scatter' as const,
+        data: jittered,
+        symbolSize: 4,
+        itemStyle: { opacity: 0.55 },
+        tooltip: {
+          // 让 tooltip 显示对应类目与数值（可选）
+          formatter: (p: any) => {
+            const idx = p.value?.[0]
+            const y   = p.value?.[1]
+            const cat = Array.isArray(bp.categories) ? bp.categories[idx] : idx
+            return `${p.seriesName}<br/>${cat}: ${y}`
+          }
+        }
+      }
+    })
+    const meanLineData: (number|null)[] = bp.stats.map(s => {
+      const v = Number(s.mean)
+      return Number.isFinite(v) ? v : null
+    })
+const hasMeanLine = meanLineData.some(v => v !== null)
+    const usl = bp?.spec?.usl != null ? Number(bp.spec.usl) : null
+    const lsl = bp?.spec?.lsl != null ? Number(bp.spec.lsl) : null
+
+    // 仅保留“真数值”
+    const hasUSL = Number.isFinite(usl as number)
+    const hasLSL = Number.isFinite(lsl as number)
+
+    // 组装 markLine 的两条线（分别设置颜色）
+    const markLineData: any[] = []
+    if (hasUSL) {
+      markLineData.push({
+        yAxis: usl,
+        name: '规格上限',
+        lineStyle: { color: '#f6ad55', type: 'dashed', width: 1.6 }, // 黄色
+      })
+    }
+    if (hasLSL) {
+      markLineData.push({
+        yAxis: lsl,
+        name: '规格下限',
+        lineStyle: { color: '#3b82f6', type: 'dashed', width: 1.6 }, // 蓝色
+      })
+    }
         // 4.1 类目与长度
     const cats = Array.isArray(bp.categories) ? bp.categories.map(String) : []
     const categories: string[] = (bp as any)?.categories?.map(String) ?? cats ?? []
@@ -558,38 +737,96 @@ async function onSearch() {
       },
       legend: {
         top: 6, right: 12,
-        data: ['箱型', ...Object.keys(bp.points_by_temp).map(t => `T=${t}`)],
+        data: [
+          '箱型',
+          ...(hasMeanLine ? ['均值'] : []),
+          ...Object.keys(bp.points_by_temp).map(t => `T=${t}`)
+        ],
         icon: 'circle', itemWidth: 8, itemHeight: 8, textStyle: { fontSize: 12 }
       },
-      grid: { left: 52, right: 20, top: 56, bottom: 70 },
+      grid: { left: 52, right: 64, top: 56, bottom: 110 },
       tooltip: { trigger: 'item' },
       xAxis: {
         type: 'category',
         data: bp.categories,
         boundaryGap: true,
-        axisLabel: { rotate: 28, margin: 14 }
+        axisLabel: { rotate: 0, margin: 14 }
       },
-      yAxis: { type: 'value', name: bp.parameter_type },
+        yAxis: {
+          type: 'value',
+          name: bp.parameter_type,
+          // 动态扩展 y 轴范围，确保能看到上下限两条线
+          min: (v: any) => {
+            let m = v.min
+            if (hasUSL) m = Math.min(m, usl as number)
+            if (hasLSL) m = Math.min(m, lsl as number)
+            const padding = (v.max - v.min) * 0.05
+            return Math.floor((m - padding) * 1000) / 1000
+          },
+          max: (v: any) => {
+            let M = v.max
+            if (hasUSL) M = Math.max(M, usl as number)
+            if (hasLSL) M = Math.max(M, lsl as number)
+            const padding = (v.max - v.min) * 0.05
+            return Math.ceil((M + padding) * 1000) / 1000
+          },
+      },
       dataZoom: [
-        { type: 'slider', startValue, endValue, height: 22, bottom: 40 },
+        { type: 'slider', startValue, endValue, height: 22, bottom: 8 },
         { type: 'inside', startValue, endValue },
+        {
+          type: 'slider',
+          yAxisIndex: 0,
+          orient: 'vertical',
+          right: 6,       // 竖直滑块贴右侧
+          top: 64,
+          bottom: 86,     // 给底部 X 轴 slider 留出空间
+          width: 16,
+          filterMode: 'none',   // 不裁掉数据，仅改变显示窗口
+          // 可选美化
+          // handleSize: 10,
+          // handleStyle: { color: '#999' }
+        },
+        {
+          type: 'inside',
+          yAxisIndex: 0,
+          filterMode: 'none'
+        }
       ],
       series: [
         {
           name: '箱型',
           type: 'boxplot',
           data: boxData,
+          boxWidth: [70, 100],
           // 黄色规格线
-          markLine: (bp.spec.usl != null || bp.spec.lsl != null) ? {
-            symbol: 'none',
-            lineStyle: { color: '#f6ad55', width: 1.2 },
-            label: { formatter: ({data}) => data.name ?? '' },
-            data: [
-              ...(bp.spec.usl != null ? [{ yAxis: bp.spec.usl, name: '规格上限' }] : []),
-              ...(bp.spec.lsl != null ? [{ yAxis: bp.spec.lsl, name: '规格下限' }] : []),
-            ]
-          } : undefined
+          markLine: markLineData.length
+            ? {
+                symbol: 'none',
+                animation: false,
+                label: {
+                  formatter: (p: any) => p?.data?.name ?? '',
+                  color: '#6b7280'
+                },
+                data: markLineData,
+                // 提高层级，避免被其它 series 盖住
+                lineStyle: { width: 1.6 },
+                z: 10
+              }
+            : undefined
         },
+            ...(hasMeanLine ? [{
+          name: '均值',
+          type: 'line',
+          data: meanLineData,          // 与 x 轴类目一一对应
+          connectNulls: true,          // 中间有空值也能连起来
+          smooth: 0.2,                 // 略微平滑（可设 0 直线）
+          symbol: 'circle',
+          symbolSize: 6,
+          z: 5,                        // 盖在箱体上方
+          lineStyle: { color: '#22c55e', type: 'dashed', width: 2 },
+          itemStyle: { color: '#22c55e' }
+        }] : []),
         ...scatterSeries
       ]
     }
@@ -615,6 +852,7 @@ function onReset() {
       workorders: [] as string[],
       machines: [] as string[],
       channels: [] as number[],
+      operators: [] as string[],
       wafer_types: [] as string[],
       temps: TEMP_OPTIONS.map(t => t.value),
   }

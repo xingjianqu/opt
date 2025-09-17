@@ -1,287 +1,301 @@
 # app/services/analysis_type_2.py
-from typing import List, Dict, Optional
+from __future__ import annotations
+
+import logging
+from typing import Any, Dict, List, Tuple
+
+import numpy as np
 import pandas as pd
 from sqlalchemy import text
-from app.services.analysis_type_1 import (
-    TYPE_FIELD_MAP, pick_engines_by_sites,  # 直接用你已有的映射/引擎选择
-)  # 仅导入所需；如需避免循环依赖，可复制 TYPE_FIELD_MAP
 
-# —— 多因子箱线图数据 —— #
-def generate_boxplot_data_multi(
-    engines: List,                 # 由 sites 挑好的引擎列表（和 type1 一致）
-    type_choice: str,
-    factors: List[Dict[str, str]], # [{station, parameter_type}, ...] 2~5 个
-    start_date: str,
-    end_date: str,
-    *,
-    part_no: str,
-    filter_outliers: bool = False,
-    workorders: Optional[List[str]] = None,
-    machines: Optional[List[str]] = None,
-    channels: Optional[List[int]] = None,
-    wafer_types: Optional[List[str]] = None,
-    temps: Optional[List[str]] = None,
-):
-    import pandas as pd
-    from sqlalchemy import text
-    from collections import Counter
-    import numpy as np
+# 复用：选库/字段映射等
+from app.schemas.type2 import MultiFactorPayload, FactorSpec
+from app.services import analysis_type_1 as base
 
-    # 1) 横坐标字段
-    type_field = TYPE_FIELD_MAP.get(type_choice)
-    if not type_field:
+logger = logging.getLogger(__name__)
+
+
+# ============== 与 type1 对齐的小工具 ==============
+
+def _group_expr(type_choice: str) -> str:
+    # 日期按天；其它从 TYPE_FIELD_MAP 取
+    if type_choice == "日期":
+        return "CAST(date_trunc('day', \"EndTime\") AS date)"
+    field = getattr(base, "TYPE_FIELD_MAP", {}).get(type_choice)
+    if not field:
         raise ValueError(f"Invalid type_choice: {type_choice!r}")
+    return field
 
-    # 2) 通用 WHERE 片段
-    common_where = [
-        '"EndTime" BETWEEN :start AND :end',
+
+def _build_where_for_factor(f: FactorSpec, payload: MultiFactorPayload) -> tuple[list[str], dict]:
+    where: list[str] = [
+        'TRIM("ItemName") ILIKE TRIM(:parameter_type)',
+        '"EndTime" BETWEEN :start_date AND :end_date',
+        'TRIM("Station")  ILIKE TRIM(:station)',
         '"PART_NO" ILIKE :part_no',
     ]
-    params_base = {
-        "start": start_date,
-        "end": end_date,
-        "part_no": f"%{part_no}%",
+    params: dict = {
+        "parameter_type": f.parameter_type,
+        "start_date": payload.start_date,
+        "end_date": payload.end_date,
+        "station": f.station,
+        "part_no": f"%{payload.part_no}%",
     }
-    if workorders:
-        common_where.append('"WorkOrder" = ANY(:workorders)')
-        params_base["workorders"] = workorders
-    if machines:
-        common_where.append('"Host_Name" = ANY(:machines)')
-        params_base["machines"] = machines
-    if channels:
-        common_where.append('"CH"::int = ANY(:channels)')
-        params_base["channels"] = channels
-    if wafer_types:
-        common_where.append('"WAFER_TYPE" = ANY(:wafer_types)')
-        params_base["wafer_types"] = wafer_types
-    if temps:
-        # 统一转字符串比较，避免小数精度影响
-        common_where.append('"Temp"::text = ANY(:temps)')
-        params_base["temps"] = [str(t) for t in temps]
+    if payload.workorders:
+        where.append('"WorkOrder" = ANY(:workorders)'); params["workorders"] = payload.workorders
+    if payload.machines:
+        where.append('"Host_Name" = ANY(:machines)'); params["machines"] = payload.machines
+    if payload.channels:
+        where.append('"CH"::int = ANY(:channels)'); params["channels"] = payload.channels
+    if payload.wafer_types:
+        where.append('"WAFER_TYPE" = ANY(:wafer_types)'); params["wafer_types"] = payload.wafer_types
+    if payload.temps:
+        where.append('"Temp"::text = ANY(:temps)'); params["temps"] = [str(t) for t in payload.temps]
+    if payload.operators:
+        where.append('"Operator" = ANY(:operators)'); params["operators"] = payload.operators
+    return where, params
 
-    # 3) 针对每个因子分别查询（ItemName + Station）
-    per_factor_frames: List[pd.DataFrame] = []
-    factor_names: List[str] = []
-    for fx in factors:
-        station = fx["station"]
-        item    = fx["parameter_type"]
-        where = [
-            f'{type_field} IS NOT NULL',
-            '"Station" ILIKE :station',
-            'TRIM("ItemName") ILIKE TRIM(:item)',
-            *common_where
-        ]
+
+def _five_number_and_mean(arr: np.ndarray) -> tuple[list[float], float]:
+    if arr.size == 0:
+        return [np.nan]*5, np.nan
+    a = np.sort(arr[~np.isnan(arr)])
+    if a.size == 0:
+        return [np.nan]*5, np.nan
+    try:
+        q1 = np.quantile(a, 0.25, method="midpoint")
+        q3 = np.quantile(a, 0.75, method="midpoint")
+    except TypeError:
+        q1 = np.percentile(a, 25)
+        q3 = np.percentile(a, 75)
+    n = a.size
+    med = float(a[n//2]) if n % 2 == 1 else float((a[n//2-1] + a[n//2]) / 2.0)
+    return [float(a[0]), float(q1), float(med), float(q3), float(a[-1])], float(np.mean(a))
+
+
+def _choose_temp_for_spec(temps: list[str] | None) -> str | None:
+    if not temps:
+        return None
+    uniq = sorted({str(t) for t in temps})
+    if len(uniq) >= 3: return uniq[1]
+    if len(uniq) == 2: return min(uniq)
+    if len(uniq) == 1: return uniq[0]
+    return None
+
+
+def _maybe_filter_outliers(df: pd.DataFrame, temps: list[str] | None, enable: bool) -> pd.DataFrame:
+    if not enable or df.empty:
+        return df
+    chosen = _choose_temp_for_spec(temps)
+    scope = df[df["Temp"].astype(str) == chosen] if chosen else df
+
+    smax = pd.to_numeric(scope.get("SpecMax"), errors="coerce")
+    smin = pd.to_numeric(scope.get("SpecMin"), errors="coerce")
+    if np.isposinf(smax.to_numpy(dtype=float)).any() or np.isneginf(smin.to_numpy(dtype=float)).any():
+        return df
+
+    def _finite_mode(series: pd.Series) -> float | None:
+        s = pd.to_numeric(series, errors="coerce")
+        s = s[np.isfinite(s)]
+        if s.empty: return None
+        m = s.mode(dropna=True)
+        return float(m.iloc[0]) if not m.empty else float(s.mean())
+
+    USL = _finite_mode(scope.get("SpecMax"))
+    LSL = _finite_mode(scope.get("SpecMin"))
+    if USL is None and LSL is None:
+        return df
+
+    vals = pd.to_numeric(df["ItemVal"], errors="coerce")
+    mask = pd.Series(True, index=df.index)
+    if LSL is not None: mask &= vals >= LSL
+    if USL is not None: mask &= vals <= USL
+    return df[mask]
+
+
+# ====================== 多因子：箱型图 ======================
+
+def generate_multi_boxplot_data(payload: MultiFactorPayload) -> Dict[str, Any]:
+    engines = base.pick_engines_by_sites(payload.sites)
+    type_expr = _group_expr(payload.type_choice)
+
+    factor_dfs: list[pd.DataFrame] = []
+    all_cats: set = set()
+
+    for f in payload.factors:
+        where, params = _build_where_for_factor(f, payload)
         sql = f"""
-            SELECT {type_field} AS type_category,
-                   "ItemVal","SpecMin","SpecMax"
+            SELECT {type_expr} AS type_category,
+                   "ItemVal","SpecMin","SpecMax","Temp"
             FROM analyze_prep
             WHERE {' AND '.join(where)}
         """
-        params = dict(params_base)
-        params.update({"station": station, "item": item})
         df_list = [pd.read_sql(text(sql), con=eng, params=params) for eng in engines]
         df = pd.concat(df_list, ignore_index=True) if df_list else pd.DataFrame(
-            columns=["type_category","ItemVal","SpecMin","SpecMax"]
+            columns=["type_category","ItemVal","SpecMin","SpecMax","Temp"]
         )
-
-        # 清洗
-        for c in ["ItemVal","SpecMin","SpecMax"]:
-            df[c] = pd.to_numeric(df[c], errors="coerce")
+        df["ItemVal"] = pd.to_numeric(df["ItemVal"], errors="coerce")
+        df["SpecMin"] = pd.to_numeric(df.get("SpecMin"), errors="coerce")
+        df["SpecMax"] = pd.to_numeric(df.get("SpecMax"), errors="coerce")
+        df["Temp"]    = df.get("Temp").astype(str)
         df = df.dropna(subset=["ItemVal"])
-        df["type_category"] = df["type_category"].astype(str)
-        df["__factor__"] = item     # 标记该行属于哪个参数因子
 
-        per_factor_frames.append(df)
-        factor_names.append(item)
+        df = _maybe_filter_outliers(df, payload.temps, payload.filter_outliers)
 
-    if not per_factor_frames:
-        return {
-            "x_field": type_choice,
-            "categories": [],
-            "series": [],
-            "outliers_by_factor": [],
-            "spec_min": None, "spec_max": None,
-            "global_mean": None, "global_std": None, "global_cpk": None,
-            "sample_count": 0,
-            "pivot_params": factor_names
-        }
+        factor_dfs.append(df)
+        if not df.empty:
+            all_cats.update(df["type_category"].unique().tolist())
 
-    # 合并后取全集类别
-    all_df = pd.concat(per_factor_frames, ignore_index=True) if len(per_factor_frames) > 1 else per_factor_frames[0]
-    categories = sorted(all_df["type_category"].dropna().unique())
+    categories = sorted(list(all_cats), key=lambda x: str(x))
+    series: list[dict] = []
+    cat_index = {c: i for i, c in enumerate(categories)}
 
-    # 5数与离群点
-    def five_nums(series: pd.Series):
-        if series.empty: return None
-        s = series.astype(float)
-        return [float(s.min()), float(s.quantile(0.25)), float(s.median()),
-                float(s.quantile(0.75)), float(s.max())]
+    for f, df in zip(payload.factors, factor_dfs):
+        by_cat = {c: [] for c in categories}
+        for _, r in df.iterrows():
+            c = r["type_category"]
+            if c in by_cat:
+                by_cat[c].append(float(r["ItemVal"]))
 
-    def outlier_points(series: pd.Series, x_idx: int):
-        """返回该分组的离群点二维坐标：[ [xIndex, value], ... ]（IQR 1.5倍规则）"""
-        if series.empty: return []
-        s = series.astype(float)
-        q1, q3 = s.quantile(0.25), s.quantile(0.75)
-        iqr = q3 - q1
-        low, high = q1 - 1.5*iqr, q3 + 1.5*iqr
-        vals = s[(s < low) | (s > high)]
-        return [[x_idx, float(v)] for v in vals.tolist()]
+        boxes, means = [], []
+        for c in categories:
+            arr = np.array(by_cat[c], dtype=float) if by_cat[c] else np.array([], dtype=float)
+            stats, mean = _five_number_and_mean(arr)
+            boxes.append(stats); means.append(mean)
 
-    # 组装多系列（每个参数因子一个 boxplot 系列）
-    series_out = []
-    outliers_by_factor = []  # [{name, points: [[idx,val], ...]}]
-    for item in factor_names:
-        sub = all_df[all_df["__factor__"] == item]
-        row_data, out_points = [], []
-        for idx, cat in enumerate(categories):
-            vals = sub.loc[sub["type_category"] == cat, "ItemVal"]
-            row_data.append(five_nums(vals))
-            out_points += outlier_points(vals, idx)
-        series_out.append({"name": item, "data": row_data})
-        outliers_by_factor.append({"name": item, "points": out_points})
+        points_by_temp: dict[str, list[list[float]]] = {}
+        if not df.empty:
+            for t, sub in df.groupby("Temp", dropna=False):
+                pts = [
+                    [cat_index.get(cc), float(v)]
+                    for cc, v in zip(sub["type_category"], sub["ItemVal"])
+                    if cc in cat_index
+                ]
+                points_by_temp[str(t)] = pts
 
-    # —— 全局规格上下限（取众数/最常见的上下限；若不可得则 None）——
-    spec_pairs = all_df.dropna(subset=["SpecMin","SpecMax"])[["SpecMin","SpecMax"]]
-    if not spec_pairs.empty:
-        # 使用（SpecMin, SpecMax）成对的众数
-        pair_tuples = list(map(tuple, spec_pairs.round(9).to_numpy()))
-        ((spec_min, spec_max), _) = Counter(pair_tuples).most_common(1)[0]
-        spec_min = float(spec_min); spec_max = float(spec_max)
-    else:
-        spec_min = None; spec_max = None
+        series.append({
+            "station": f.station,
+            "parameter_type": f.parameter_type,
+            "box": boxes,
+            "mean": means,
+            "points_by_temp": points_by_temp,
+        })
 
-    # —— 全局均值/标准差/CPK ——（跨所有因子与类别的样本）
-    all_vals = all_df["ItemVal"].astype(float).to_numpy()
-    global_mean = float(np.mean(all_vals)) if all_vals.size else None
-    global_std  = float(np.std(all_vals, ddof=1)) if all_vals.size > 1 else None
-    # 临时 CPK 公式：min( (USL-mean)/(3σ), (mean-LSL)/(3σ) )
-    if global_std and global_std > 0 and spec_min is not None and spec_max is not None:
-        cpk1 = (spec_max - global_mean) / (3.0 * global_std)
-        cpk2 = (global_mean - spec_min) / (3.0 * global_std)
-        global_cpk = float(min(cpk1, cpk2))
-    else:
-        global_cpk = None
-
+    params_readable = [f"{f.station}::{f.parameter_type}" for f in payload.factors]
     return {
-        "x_field": type_choice,
+        "x_field": payload.type_choice,
         "categories": categories,
-        "series": series_out,             # 多 boxplot
-        "outliers_by_factor": outliers_by_factor,  # 多 scatter
-        "spec_min": spec_min, "spec_max": spec_max,
-        "global_mean": global_mean, "global_std": global_std, "global_cpk": global_cpk,
-        "sample_count": int(all_vals.size),
-        "pivot_params": factor_names,     # 表格行转列会用到
+        "params": params_readable,
+        "series": series,
     }
 
 
-# —— 多因子行转列数据表 —— #
-def generate_table_multi(
-    engines: List,
-    factors: List[Dict[str, str]],   # [{station, parameter_type}]
-    start_date: str,
-    end_date: str,
-    *,
-    part_no: str,
-    workorders: Optional[List[str]] = None,
-    machines: Optional[List[str]] = None,
-    channels: Optional[List[int]] = None,
-    wafer_types: Optional[List[str]] = None,
-    temps: Optional[List[str]] = None,
-):
-    """
-    返回两类透视后的明细：
-    - 固定 6 列的 WAFER_TYPE → 列（值= WAFER）
-    - 选择的参数类型 → 列（值 = ItemVal, 使用 MAX 聚合）
-    最终字段顺序：
-      row_no, PART_NO, SN, WorkOrder, Station, Operator,
-      [TIA,PIC,Laser,PD,PCBA,DSP],
-      [动态参数列...],
-      Temp, CH, EndTime
-    """
-    # 固定 WaferType 列
-    WAFER_TYPES = ['TIA', 'PIC', 'Laser', 'PD', 'PCBA', 'DSP']
+# ====================== 多因子：明细表（严格对齐字段名） ======================
 
-    # 1) 共同 WHERE
-    common_where = [
-        '"EndTime" BETWEEN :start AND :end',
+def generate_multi_table_data(payload: MultiFactorPayload) -> List[Dict[str, Any]]:
+    engines = base.pick_engines_by_sites(payload.sites)
+
+    where: list[str] = [
         '"PART_NO" ILIKE :part_no',
+        '"EndTime" BETWEEN :start_date AND :end_date',
     ]
-    params_base = {"start": start_date, "end": end_date, "part_no": f"%{part_no}%"}
-    if workorders:
-        common_where.append('"WorkOrder" = ANY(:workorders)')
-        params_base["workorders"] = workorders
-    if machines:
-        common_where.append('"Host_Name" = ANY(:machines)')
-        params_base["machines"] = machines
-    if channels:
-        common_where.append('"CH"::int = ANY(:channels)')
-        params_base["channels"] = channels
-    if wafer_types:
-        common_where.append('"WAFER_TYPE" = ANY(:wafer_types)')
-        params_base["wafer_types"] = wafer_types
-    if temps:
-        common_where.append('"Temp"::text = ANY(:temps)')
-        params_base["temps"] = [str(t) for t in temps]
+    params: dict = {
+        "part_no": f"%{payload.part_no}%",
+        "start_date": payload.start_date,
+        "end_date": payload.end_date,
+    }
+    if payload.workorders:
+        where.append('"WorkOrder" = ANY(:workorders)'); params["workorders"] = payload.workorders
+    if payload.machines:
+        where.append('"Host_Name" = ANY(:machines)'); params["machines"] = payload.machines
+    if payload.channels:
+        where.append('"CH"::int = ANY(:channels)'); params["channels"] = payload.channels
+    if payload.wafer_types:
+        where.append('"WAFER_TYPE" = ANY(:wafer_types)'); params["wafer_types"] = payload.wafer_types
+    if payload.temps:
+        where.append('"Temp"::text = ANY(:temps)'); params["temps"] = [str(t) for t in payload.temps]
+    if payload.operators:
+        where.append('"Operator" = ANY(:operators)'); params["operators"] = payload.operators
 
-    # 2) 仅收集“选中的 (ItemName, Station)”数据
-    ors = []
-    params = dict(params_base)
-    for i, fx in enumerate(factors, 1):
-        ors.append(f'(TRIM("ItemName") ILIKE TRIM(:p{i}) AND "Station" ILIKE :s{i})')
-        params[f"p{i}"] = fx["parameter_type"]
-        params[f"s{i}"] = fx["station"]
+    stations = sorted({f.station for f in payload.factors if f.station})
+    if stations:
+        where.append('TRIM("Station") = ANY(:stations)')
+        params["stations"] = [s.strip() for s in stations]
 
-    base_sql = f"""
-        SELECT
-            "PART_NO","SN","WorkOrder","Station","Operator",
-            "Temp","CH","ItemName","ItemVal","EndTime",
-            "WAFER_TYPE","WAFER"
-        FROM analyze_prep
-        WHERE ( {' OR '.join(ors)} )
-          AND {' AND '.join(common_where)}
-    """
-
-    # 3) 透视 A：参数类型 → 列（值=ItemVal；MAX 聚合）
-    param_cols = [fx["parameter_type"] for fx in factors]
-    pivot_params_expr = ",\n                ".join(
-        [f'MAX(CASE WHEN TRIM("ItemName") ILIKE TRIM(\'{c}\') THEN "ItemVal" END) AS "{c}"' for c in param_cols]
-    )
-
-    # 4) 透视 B：WaferType → 列（值=WAFER；MAX 聚合；固定 6 列）
-    pivot_wafers_expr = ",\n                ".join(
-        [f'MAX(CASE WHEN "WAFER_TYPE" = \'{t}\' THEN "WAFER" END) AS "{t}"' for t in WAFER_TYPES]
-    )
-
+    param_types = sorted({f.parameter_type for f in payload.factors if f.parameter_type})
+    if param_types:
+        # 与 type1 风格一致：使用 TRIM + ANY
+        # 这里用 “=” 精确匹配；如果你更倾向大小写不敏感，可改为 ILIKE ANY(:param_types)
+        where.append('TRIM("ItemName") = ANY(:param_types)')
+        params["param_types"] = [p.strip() for p in param_types]
+    # ★ 关键修复：别名全部加双引号，避免 PG 折成小写
     sql = f"""
-        WITH base AS (
-            {base_sql}
-        ),
-        pivoted AS (
-            SELECT
-                b."PART_NO", b."SN", b."WorkOrder", b."Station", b."Operator",
-                {pivot_wafers_expr},
-                {pivot_params_expr},
-                b."Temp", b."CH", b."EndTime"
-            FROM base b
-            GROUP BY
-                b."PART_NO", b."SN", b."WorkOrder", b."Station", b."Operator",
-                b."Temp", b."CH", b."EndTime"
-        )
         SELECT
-            ROW_NUMBER() OVER (ORDER BY "EndTime" DESC, "SN", "CH") AS "row_no",
-            "PART_NO","SN","WorkOrder","Station","Operator",
-            {", ".join([f'"{t}"' for t in WAFER_TYPES])},
-            {", ".join([f'"{c}"' for c in param_cols])},
-            "Temp","CH","EndTime"
-        FROM pivoted
+          "PART_NO"     AS "PART_NO",
+          "SN"          AS "SN",
+          "WorkOrder"   AS "WorkOrder",
+          "Station"     AS "Station",
+          "Operator"    AS "Operator",
+          "Temp"        AS "Temp",
+          "CH"          AS "CH",
+          "WAFER"       AS "WAFER",
+          "WAFER_TYPE"  AS "WAFER_TYPE",
+          "ItemName"    AS "ItemName",
+          CAST("ItemVal" AS double precision) AS "ItemVal",
+          "EndTime"     AS "EndTime"
+        FROM analyze_prep
+        WHERE {' AND '.join(where)}
         ORDER BY "EndTime" DESC
         LIMIT 2000
     """
+    df_list = [pd.read_sql(text(sql), con=eng, params=params) for eng in engines]
+    if df_list:
+        df = pd.concat(df_list, ignore_index=True)
+    else:
+        df = pd.DataFrame(columns=[
+            "PART_NO","SN","WorkOrder","Station","Operator","Temp","CH",
+            "WAFER","WAFER_TYPE","ItemName","ItemVal","EndTime"
+        ])
+    if df.empty:
+        return []
 
-    frames = []
-    for eng in engines:
-        frames.append(pd.read_sql(text(sql), con=eng, params=params))
-    df = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    # 预置 WAFER_TYPE → 列
+    wafer_cols = ["TIA","PIC","Laser","PD","PCBA","DSP"]
+    for c in wafer_cols:
+        if c not in df.columns:
+            df[c] = None
+    # 写入 WAFER 到相应类型列
+    for idx, row in df.iterrows():
+        wt = str(row.get("WAFER_TYPE") or "").strip()
+        if wt in wafer_cols:
+            df.at[idx, wt] = row.get("WAFER")
 
-    # 输出：数据 + 动态参数列（供前端生成列头）
-    return df.to_dict(orient="records"), param_cols
+    # 选中参数（工站::参数）→ 列，值=ItemVal
+    param_pairs = [(f.station, f.parameter_type) for f in payload.factors]
+    param_cols = [f"{s}::{p}" for s, p in param_pairs]
+    for c in param_cols:
+        if c not in df.columns:
+            df[c] = np.nan
+    for idx, row in df.iterrows():
+        pair = (row.get("Station"), row.get("ItemName"))
+        if pair in param_pairs:
+            col = f"{pair[0]}::{pair[1]}"
+            df.at[idx, col] = row.get("ItemVal")
+
+    # 聚合：同 key 合并
+    key_cols = ["PART_NO","SN","WorkOrder","Station","Operator","Temp","CH","EndTime"]
+    # 只挑我们要输出的列；顺序与前端一致
+    out_cols = ["PART_NO","SN","WorkOrder","Station","Operator","Temp","CH"] \
+               + wafer_cols + param_cols + ["ItemName","ItemVal","EndTime"]
+    # 保障列存在（即使上游某些列被方言改名，也不会再抛异常）
+    for col in out_cols:
+        if col not in df.columns:
+            df[col] = np.nan
+
+    dfo = df[out_cols].sort_values("EndTime", ascending=False)
+    agg_map = {**{c: 'max' for c in wafer_cols + param_cols}, 'ItemName': 'last', 'ItemVal': 'last', 'EndTime': 'last'}
+    dfo = dfo.groupby(key_cols, as_index=False).agg(agg_map)
+
+    # 序号
+    dfo.insert(0, "row_no", range(1, len(dfo)+1))
+    return dfo.to_dict(orient="records")

@@ -23,6 +23,7 @@ class Type1Payload(BaseModel):
     channels:  List[int]  = Field(default_factory=list)
     wafer_types: List[str] = Field(default_factory=list)
     temps: List[str] = Field(default_factory=list)
+    operators: List[str] = Field(default_factory=list, max_items=10)
 
     @field_validator("type_choice")
     @classmethod

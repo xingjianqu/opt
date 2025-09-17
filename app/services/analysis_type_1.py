@@ -5,9 +5,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 import pandas as pd
 from typing import Optional, List, Dict
-import pprint
-import io  # ← 新增：用于返回 PNG 二进制
-
+import numpy as np
 
 user = 'wedata_it.szos_lei.ren'
 password = 'Wedata@2024'
@@ -59,15 +57,9 @@ TYPE_FIELD_MAP = {
     "Fiber":  '"FiberNo"',
 }
 
-# def _remove_outliers(df: pd.DataFrame, col: str) -> pd.DataFrame:
-#     """基于 IQR 方法剔除异常值"""
-#     q1 = df[col].quantile(0.25)
-#     q3 = df[col].quantile(0.75)
-#     iqr = q3 - q1
-#     lower, upper = q1 - 1.5 * iqr, q3 + 1.5 * iqr
-#     return df[(df[col] >= lower) & (df[col] <= upper)]
 
-# ① 函数签名：多一个 temps 可选筛选
+
+# app/services/analysis_type_1.py
 def generate_boxplot_data(
     engines: list,
     type_choice: str,
@@ -81,14 +73,20 @@ def generate_boxplot_data(
     workorders: list[str] | None = None,
     machines:  list[str] | None = None,
     channels:  list[int]  | None = None,
-    wafer_types: list[str] | None = None,     # 之前已加
-    temps:      list[str] | None = None,      # ← 新增（温度多选）
+    wafer_types: list[str] | None = None,
+    temps:      list[str] | None = None,
+    operators:  list[str] | None = None,
 ):
-    type_field = TYPE_FIELD_MAP.get(type_choice)
-    if not type_field:
-        raise ValueError(f"Invalid type_choice: {type_choice!r}")
+    # ① 横轴：日期按天聚合
+    if type_choice == "日期":
+        type_expr = 'CAST(date_trunc(\'day\',"EndTime") AS date)'
+    else:
+        type_field = TYPE_FIELD_MAP.get(type_choice)
+        if not type_field:
+            raise ValueError(f"Invalid type_choice: {type_choice!r}")
+        type_expr = type_field
 
-    # 1) 基础 WHERE（必选项）
+    # ② WHERE
     where = [
         'TRIM("ItemName") ILIKE TRIM(:parameter_type)',
         '"EndTime" BETWEEN :start_date AND :end_date',
@@ -102,63 +100,79 @@ def generate_boxplot_data(
         "station": station,
         "part_no": f"%{part_no}%",
     }
-
-    # 2) 可选筛选：有值再追加 AND，并追加对应 params
     if workorders:
-        where.append('"WorkOrder" = ANY(:workorders)')
-        params["workorders"] = workorders
+        where.append('"WorkOrder" = ANY(:workorders)'); params["workorders"] = workorders
     if machines:
-        where.append('"Host_Name" = ANY(:machines)')
-        params["machines"] = machines
+        where.append('"Host_Name" = ANY(:machines)'); params["machines"] = machines
     if channels:
-        where.append('"CH"::int = ANY(:channels)')
-        params["channels"] = channels
+        where.append('"CH"::int = ANY(:channels)'); params["channels"] = channels
     if wafer_types:
-        where.append('"WAFER_TYPE" = ANY(:wafer_types)')
-        params["wafer_types"] = wafer_types
+        where.append('"WAFER_TYPE" = ANY(:wafer_types)'); params["wafer_types"] = wafer_types
     if temps:
-        where.append('"Temp"::text = ANY(:temps)')
-        params["temps"] = [str(t) for t in temps]
+        where.append('"Temp"::text = ANY(:temps)'); params["temps"] = [str(t) for t in temps]
+    if operators:
+        where.append('"Operator" = ANY(:operators)'); params["operators"] = operators
 
-    # 3) 组装最终 SQL
     sql = f"""
-        SELECT
-            {type_field} AS type_category,
-            "ItemVal","SpecMin","SpecMax","Temp"
+        SELECT {type_expr} AS type_category,
+               "ItemVal","SpecMin","SpecMax","Temp"
         FROM analyze_prep
         WHERE {' AND '.join(where)}
     """
 
-
+    # ③ 装载
     df_list = [pd.read_sql(text(sql), con=eng, params=params) for eng in engines]
     df = pd.concat(df_list, ignore_index=True) if df_list else pd.DataFrame(
         columns=["type_category","ItemVal","SpecMin","SpecMax","Temp"]
     )
-
-    # ③ 清洗
     df["ItemVal"] = pd.to_numeric(df["ItemVal"], errors="coerce")
     df["SpecMin"] = pd.to_numeric(df["SpecMin"], errors="coerce")
     df["SpecMax"] = pd.to_numeric(df["SpecMax"], errors="coerce")
     df["Temp"]    = df["Temp"].astype(str)
     df = df.dropna(subset=["ItemVal"])
 
-    # ④ 规格上下限的“取值逻辑”：优先用众数（mode），无则用中位数（稳健）
-    def pick_spec(s: pd.Series) -> float | None:
-        s = pd.to_numeric(s, errors="coerce").dropna()
-        if s.empty: return None
+    # ④ 选温度→取规格：3 取中间；2 取较低；1 取该温；无则用全量
+    def choose_temp_for_spec(tlist: list[str] | None) -> str | None:
+        if not tlist:
+            return None
+        uniq = sorted({float(str(t)) for t in tlist})
+        if len(uniq) == 3:
+            return f"{sorted(uniq)[1]:.3f}"
+        if len(uniq) == 2:
+            return f"{min(uniq):.3f}"
+        if len(uniq) == 1:
+            return f"{uniq[0]:.3f}"
+        return None
+
+    chosen_temp = choose_temp_for_spec(temps)
+    scope = df[df["Temp"] == chosen_temp] if chosen_temp else df
+
+    # —— 关键：含 ±inf 时，不计算 USL/LSL/CPK ——
+    has_pos_inf_max = np.isposinf(scope["SpecMax"].to_numpy(dtype=float)).any() if "SpecMax" in scope.columns else False
+    has_neg_inf_min = np.isneginf(scope["SpecMin"].to_numpy(dtype=float)).any() if "SpecMin" in scope.columns else False
+
+    def pick_spec_finite(series: pd.Series) -> float | None:
+        # 只取有限值（过滤 NaN / ±inf）
+        s = pd.to_numeric(series, errors="coerce")
+        s = s[np.isfinite(s)]
+        if s.empty:
+            return None
         m = s.mode()
         return float(m.iloc[0]) if not m.empty else float(s.median())
 
-    usl = pick_spec(df["SpecMax"])
-    lsl = pick_spec(df["SpecMin"])
+    if has_pos_inf_max or has_neg_inf_min:
+        # 任一命中：不返回规格上下限
+        usl = None
+        lsl = None
+    else:
+        usl = pick_spec_finite(scope["SpecMax"])
+        lsl = pick_spec_finite(scope["SpecMin"])
 
-    # ⑤ CPK（临时公式）：min((USL-μ)/(3σ), (μ-LSL)/(3σ))，规格缺失或 σ=0 则 None
-    def calc_cpk(mean: float, std: float, lsl_: float | None, usl_: float | None) -> float | None:
-        if std is None or std <= 0 or lsl_ is None or usl_ is None:
-            return None
-        return float(min((usl_ - mean) / (3*std), (mean - lsl_) / (3*std)))
+    # ⑤ 可选：按规格上下限过滤原始值
+    if filter_outliers and (usl is not None or lsl is not None):
+        if lsl is not None: df = df[df["ItemVal"] >= lsl]
+        if usl is not None: df = df[df["ItemVal"] <= usl]
 
-    # ⑥ 无数据直接返回空壳
     if df.empty:
         return {
             "parameter_type": parameter_type, "x_field": type_choice,
@@ -168,13 +182,18 @@ def generate_boxplot_data(
             "points_by_temp": {}
         }
 
-    # ⑦ 每类的 raw & stats（含 cpk）
+    # ⑥ 统计
+    def calc_cpk(mean: float, std: float, lsl_: float | None, usl_: float | None) -> float | None:
+        if std is None or std <= 0 or lsl_ is None or usl_ is None:
+            return None
+        return float(min((usl_ - mean) / (3*std), (mean - lsl_) / (3*std)))
+
     categories = sorted(df["type_category"].dropna().astype(str).unique())
     raw, stats = [], []
     for cat in categories:
         arr = df.loc[df["type_category"].astype(str) == cat, "ItemVal"].astype(float).tolist()
         s   = pd.Series(arr)
-        mean, std = float(s.mean()), float(s.std(ddof=1)) if s.count() > 1 else 0.0
+        mean = float(s.mean()); std = float(s.std(ddof=1)) if s.count() > 1 else 0.0
         stats.append({
             "category": cat,
             "count": int(s.count()),
@@ -189,19 +208,18 @@ def generate_boxplot_data(
         })
         raw.append(arr)
 
-    # ⑧ 全局统计（右侧显示）
     g_mean = float(df["ItemVal"].mean())
     g_std  = float(df["ItemVal"].std(ddof=1)) if len(df) > 1 else 0.0
     g_cpk  = calc_cpk(g_mean, g_std, lsl, usl)
 
-    # ⑨ 温度散点：每个温度一条散点序列，点坐标为 [xIndex, y]
+    # ⑦ 温度散点（已是过滤后的 df）
     points_by_temp: dict[str, list[list[float]]] = {}
     for i, cat in enumerate(categories):
         sub = df[df["type_category"].astype(str) == cat]
         for t, grp in sub.groupby("Temp"):
             pts = [[i, float(v)] for v in grp["ItemVal"].tolist()]
             points_by_temp.setdefault(str(t), []).extend(pts)
-
+    print(usl,lsl)
     return {
         "parameter_type": parameter_type,
         "x_field": type_choice,
@@ -212,6 +230,7 @@ def generate_boxplot_data(
         "global": {"mean": g_mean, "std": g_std, "cpk": g_cpk, "count": int(len(df))},
         "points_by_temp": points_by_temp
     }
+
 
 
 

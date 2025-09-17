@@ -10,6 +10,7 @@ export default defineConfig({
       '/analysis': {
         target: 'http://127.0.0.1:8000',
         changeOrigin: true,
+        rewrite: p => p.replace(/^\/analysis/, '/')
       },
     },
   },
